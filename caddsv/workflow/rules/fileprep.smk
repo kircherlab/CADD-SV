@@ -31,9 +31,8 @@ rule flanks:
     container:
         container_for("sv")
     params:
-        tmpup_input="beds/{set}/{set}{format}_CBinput.bedup_input_tmp",
+        tmp_input="beds/{set}/{set}{format}_CBinput_flank_input_tmp",
         tmpup_sorted="beds/{set}/{set}{format}_CBinput.bedup_sorted_tmp",
-        tmpdown_input="beds/{set}/{set}{format}_CBinput.beddown_input_tmp",
         tmpdown_sorted="beds/{set}/{set}{format}_CBinput.beddown_sorted_tmp",
         flanksize=config["flank"],
     output:
@@ -43,17 +42,31 @@ rule flanks:
         down_order=temp("beds/{set}/{set}{format}_CBinput_down_order{flanksize}.txt"),
     shell:
         """
-        awk 'BEGIN{{OFS = "\t"}}{{print $0, NR-1}}' {input.CB} > {params.tmpup_input}
-        bedtools flank -i {params.tmpup_input} -g {input.genome} -l {params.flanksize} -r 0 | awk 'BEGIN{{OFS = "\t"}}{{if ($3 <= $2) $3=$2+1; if ($2 == 0) {{$2=1; $3+=1}}; print}}' | sort -k1,1 -k2,2n -k3,3n -k5,5n - > {params.tmpup_sorted}
+        awk 'BEGIN{{OFS = "\t"}}{{print $0, NR-1}}' {input.CB} > {params.tmp_input}
+
+        # A variant starting at the first base has no upstream flank.
+        {{
+            awk 'BEGIN{{OFS = "\t"}} $2 == 0 {{$3 = 1; print}}' {params.tmp_input}
+            awk '$2 != 0' {params.tmp_input} |
+                bedtools flank -i stdin -g {input.genome} -l {params.flanksize} -r 0 |
+                awk 'BEGIN{{OFS = "\t"}}{{if ($3 <= $2) $3=$2+1; if ($2 == 0) {{$2=1; $3+=1}}; print}}'
+        }} | sort -k1,1 -k2,2n -k3,3n -k5,5n - > {params.tmpup_sorted}
         cut -f1-4 {params.tmpup_sorted} > {output.up}
         cut -f5 {params.tmpup_sorted} > {output.up_order}
 
-        awk 'BEGIN{{OFS = "\t"}}{{print $0, NR-1}}' {input.CB} > {params.tmpdown_input}
-        bedtools flank -i {params.tmpdown_input} -g {input.genome} -r {params.flanksize} -l 0 | awk 'BEGIN{{OFS = "\t"}}{{if ($3 <= $2) $2=$3-1; if ($2 >= 0 && $3 > $2) print}}' | sort -k1,1 -k2,2n -k3,3n -k5,5n - > {params.tmpdown_sorted}
+        # A variant ending at the last base has no downstream flank.
+        {{
+            awk 'BEGIN{{OFS = "\t"}} FILENAME == ARGV[1] {{size[$1] = $2; next}}
+                ($1 in size) && $3 == size[$1] {{$2 = $3 - 1; print}}' {input.genome} {params.tmp_input}
+            awk 'FILENAME == ARGV[1] {{size[$1] = $2; next}}
+                !($1 in size) || $3 != size[$1]' {input.genome} {params.tmp_input} |
+                bedtools flank -i stdin -g {input.genome} -r {params.flanksize} -l 0 |
+                awk 'BEGIN{{OFS = "\t"}}{{if ($3 <= $2) $2=$3-1; if ($2 >= 0 && $3 > $2) print}}'
+        }} | sort -k1,1 -k2,2n -k3,3n -k5,5n - > {params.tmpdown_sorted}
         cut -f1-4 {params.tmpdown_sorted} > {output.down}
         cut -f5 {params.tmpdown_sorted} > {output.down_order}
 
-        rm {params.tmpup_input} {params.tmpup_sorted} {params.tmpdown_input} {params.tmpdown_sorted}
+        rm {params.tmp_input} {params.tmpup_sorted} {params.tmpdown_sorted}
         """
 if config["sequence_model"]:
     rule run_nt_script_ref:
