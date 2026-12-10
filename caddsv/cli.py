@@ -181,6 +181,14 @@ def _format_raw_score(value: str) -> str:
     return format(score.quantize(_SCORE_PRECISION, rounding=ROUND_HALF_UP), "f")
 
 
+def _score_file_header(columns: List[str]) -> str:
+    metadata = ""
+    if columns[0] in {"chr", "#chr"}:
+        metadata = f"##CADD-SV v{_installed_version()} (GRCh38 coordinates)\n"
+        columns = ["#chr", *columns[1:]]
+    return metadata + "\t".join(columns) + "\n"
+
+
 def write_final_score_file(source: Path, destination: Path) -> None:
     """Create the user-facing score file without changing workflow output."""
     with source.open(encoding="utf-8") as input_file:
@@ -190,8 +198,6 @@ def write_final_score_file(source: Path, destination: Path) -> None:
             return
 
         header = header_line.rstrip("\r\n").split("\t")
-        if header[0] == "chr":
-            header[0] = "#chr"
         raw_score_indices = [
             index
             for index, column in enumerate(header)
@@ -199,11 +205,7 @@ def write_final_score_file(source: Path, destination: Path) -> None:
         ]
 
         with destination.open("w", encoding="utf-8", newline="\n") as output_file:
-            if header[0] == "#chr":
-                output_file.write(
-                    f"##CADD-SV v{_installed_version()} (GRCh38 coordinates)\n"
-                )
-            output_file.write("\t".join(header) + "\n")
+            output_file.write(_score_file_header(header))
             for line in input_file:
                 fields = line.rstrip("\r\n").split("\t")
                 for index in raw_score_indices:
@@ -1080,17 +1082,17 @@ def run(
 
                 tmp_f.flush()
 
-            # 2) Sort cleaned rows into a second temp file
-            with tempfile.NamedTemporaryFile(mode="w+", delete=False, suffix=".bed") as sorted_tmp:
-                sorted_tmp_path = sorted_tmp.name
-                subprocess.run(
-                    ["sort", "-k1,1", "-k2,2n", tmp_path],
-                    stdout=sorted_tmp,
-                    check=True,
-                )
-
-            # Clean up first temp file
-            os.unlink(tmp_path)
+            # 2) Sort cleaned rows if any remain
+            sorted_tmp_path = tmp_path
+            if os.path.getsize(tmp_path):
+                with tempfile.NamedTemporaryFile(mode="w+", delete=False, suffix=".bed") as sorted_tmp:
+                    sorted_tmp_path = sorted_tmp.name
+                    subprocess.run(
+                        ["sort", "-k1,1", "-k2,2n", tmp_path],
+                        stdout=sorted_tmp,
+                        check=True,
+                    )
+                os.unlink(tmp_path)
 
             # Now compare preprocessed content with existing target
             if target.exists():
@@ -1135,6 +1137,32 @@ def run(
                     f"  - create {expected} manually."
                 )
             datasets.append(name)
+
+    skip_postprocessing = (
+        dry_run
+        or unlock
+        or bool(
+            extra_snakemake_options
+            & (_SNAKEMAKE_INSPECTION_OPTIONS | _SNAKEMAKE_DESTRUCTIVE_OPTIONS)
+        )
+    )
+    if mode == "scoring" and not skip_postprocessing:
+        nonempty_datasets = []
+        columns = ["chr", "start", "end", "type", "CADD-SV_PHRED", "CADD-SV_score"]
+        if sequence_model:
+            columns.extend(["CADD-SV-SR_PHRED", "CADD-SV-SR_score"])
+        if all_scores:
+            columns.extend(["CADD-SV-seqonly_PHRED", "CADD-SV-seqonly_score"])
+        for name in datasets:
+            if (input_dir / f"id_{name}.bed").stat().st_size:
+                nonempty_datasets.append(name)
+            else:
+                destination = outdir / f"{name}_score.tsv"
+                destination.write_text(_score_file_header(columns), encoding="utf-8")
+                typer.echo(f"No scorable BED records for {name}; wrote {destination}.")
+        datasets = nonempty_datasets
+        if not datasets:
+            return
 
     datasets_value = ",".join(datasets)
     resolved_conda_prefix: Optional[Path] = None
@@ -1222,17 +1250,6 @@ def run(
     else:
         subprocess.run(cmd, check=True, env=env)
 
-    skip_postprocessing = (
-        dry_run
-        or unlock
-        or bool(
-            extra_snakemake_options
-            & (
-                _SNAKEMAKE_INSPECTION_OPTIONS
-                | _SNAKEMAKE_DESTRUCTIVE_OPTIONS
-            )
-        )
-    )
     if skip_postprocessing:
         typer.echo(
             "Snakemake completed without CADD-SV score post-processing."

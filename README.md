@@ -327,6 +327,10 @@ chromosomes (`chr1` through `chr22`, `chrX`, `chrY`), keeps supported SV types,
 skips short rows, sorts by chromosome and start, and writes the normalized file
 under `<output-dir>/input/`.
 
+If no records remain in a BED file, CADD-SV skips scoring that dataset and
+writes a header-only TSV with the coordinate and score columns for the selected
+mode. Other datasets in the same run are scored as usual.
+
 Compressed `.bed.gz` files are not auto-preprocessed; decompress them first or
 prepare the normalized input manually.
 
