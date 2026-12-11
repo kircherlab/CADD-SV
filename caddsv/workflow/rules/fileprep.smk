@@ -31,7 +31,7 @@ rule flanks:
     container:
         container_for("sv")
     params:
-        tmp_input="beds/{set}/{set}{format}_CBinput_flank_input_tmp",
+        tmp_prefix="beds/{set}/{set}{format}_CBinput_flank_tmp",
         tmpup_sorted="beds/{set}/{set}{format}_CBinput.bedup_sorted_tmp",
         tmpdown_sorted="beds/{set}/{set}{format}_CBinput.beddown_sorted_tmp",
         flanksize=config["flank"],
@@ -42,31 +42,37 @@ rule flanks:
         down_order=temp("beds/{set}/{set}{format}_CBinput_down_order{flanksize}.txt"),
     shell:
         """
-        awk 'BEGIN{{OFS = "\t"}}{{print $0, NR-1}}' {input.CB} > {params.tmp_input}
+        # Partition both sides in one pass. BEDTools handles the ordinary records,
+        # including its special handling of zero-length insertions.
+        prefix={params.tmp_prefix:q}
+        : > "$prefix.up"
+        : > "$prefix.down"
+        : > "$prefix.up_edge"
+        : > "$prefix.down_edge"
+        awk -v prefix="$prefix" 'BEGIN{{OFS="\t"}}
+            FILENAME == ARGV[1] {{size[$1]=$2; next}}
+            {{
+                id=FNR-1
+                # BEDTools expands a zero-length BED record by one base on each side.
+                point=($2 == $3)
+                if ($2 == 0 || (point && $2 == 1)) print $1,0,1,$4,id > (prefix ".up_edge")
+                else print $0,id > (prefix ".up")
+                if (($1 in size) && ($3 == size[$1] || (point && $3 == size[$1]-1)))
+                    print $1,size[$1]-1,size[$1],$4,id > (prefix ".down_edge")
+                else print $0,id > (prefix ".down")
+            }}' {input.genome:q} {input.CB:q}
 
-        # A variant starting at the first base has no upstream flank.
-        {{
-            awk 'BEGIN{{OFS = "\t"}} $2 == 0 {{$3 = 1; print}}' {params.tmp_input}
-            awk '$2 != 0' {params.tmp_input} |
-                bedtools flank -i stdin -g {input.genome} -l {params.flanksize} -r 0 |
-                awk 'BEGIN{{OFS = "\t"}}{{if ($3 <= $2) $3=$2+1; if ($2 == 0) {{$2=1; $3+=1}}; print}}'
-        }} | sort -k1,1 -k2,2n -k3,3n -k5,5n - > {params.tmpup_sorted}
+        bedtools flank -i "$prefix.up" -g {input.genome:q} -l {params.flanksize} -r 0 |
+            sort -k1,1 -k2,2n -k3,3n -k5,5n - "$prefix.up_edge" > {params.tmpup_sorted}
         cut -f1-4 {params.tmpup_sorted} > {output.up}
         cut -f5 {params.tmpup_sorted} > {output.up_order}
 
-        # A variant ending at the last base has no downstream flank.
-        {{
-            awk 'BEGIN{{OFS = "\t"}} FILENAME == ARGV[1] {{size[$1] = $2; next}}
-                ($1 in size) && $3 == size[$1] {{$2 = $3 - 1; print}}' {input.genome} {params.tmp_input}
-            awk 'FILENAME == ARGV[1] {{size[$1] = $2; next}}
-                !($1 in size) || $3 != size[$1]' {input.genome} {params.tmp_input} |
-                bedtools flank -i stdin -g {input.genome} -r {params.flanksize} -l 0 |
-                awk 'BEGIN{{OFS = "\t"}}{{if ($3 <= $2) $2=$3-1; if ($2 >= 0 && $3 > $2) print}}'
-        }} | sort -k1,1 -k2,2n -k3,3n -k5,5n - > {params.tmpdown_sorted}
+        bedtools flank -i "$prefix.down" -g {input.genome:q} -l 0 -r {params.flanksize} |
+            sort -k1,1 -k2,2n -k3,3n -k5,5n - "$prefix.down_edge" > {params.tmpdown_sorted}
         cut -f1-4 {params.tmpdown_sorted} > {output.down}
         cut -f5 {params.tmpdown_sorted} > {output.down_order}
 
-        rm {params.tmp_input} {params.tmpup_sorted} {params.tmpdown_sorted}
+        rm "$prefix.up" "$prefix.down" "$prefix.up_edge" "$prefix.down_edge" {params.tmpup_sorted} {params.tmpdown_sorted}
         """
 if config["sequence_model"]:
     rule run_nt_script_ref:
