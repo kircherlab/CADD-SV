@@ -1,40 +1,61 @@
-import pandas as pd
-import numpy as np
 import sys
+
+import numpy as np
+import pandas as pd
 import pysam
 
-input_bed = pd.read_table(sys.argv[1], header=None)
-input_anno = pysam.TabixFile(sys.argv[2])
-contigs = set(input_anno.contigs)
 
-positive_only_indices = [3, 4, 13, 14]
-may_have_negatives_indices = [i for i in range(3, 15) if i not in positive_only_indices]
+# Match the contiguous reduction blocks used by the workflow's NumPy version.
+BLOCK_SIZE = 8192
+SIGNED_COLUMNS = range(5, 13)
+FEATURE_COLUMNS = range(3, 15)
 
-for _, row in input_bed.iterrows():
-    chrom, start, end = row[0], row[1], row[2]
-    values = {i: [] for i in range(3, 15)}
 
-    if chrom in contigs:
-        for line in input_anno.fetch(str(chrom), start, end):
-            fields = line.strip().split('\t')
-            for i in range(3, 15):
-                if i < len(fields):
-                    val = 0.0 if fields[i] == "." else float(fields[i])
-                    values[i].append(val)
+def aggregate_features(records):
+    minima = [None] * 15
+    maxima = [None] * 15
+    totals = [0.0] * 15
+    # Buffer each signed column independently because records may omit trailing fields.
+    buffers = {i: [] for i in SIGNED_COLUMNS}
 
-        if not any(values[i] for i in values):
-            print(chrom, start, end, *["."] * 32, sep="\t")
-        else:
-            output = [chrom, start, end]
-            for i in range(3, 15):
-                col = values[i]
-                if not col:
-                    stats = ["."] * (2 if i in positive_only_indices else 3)
-                elif i in positive_only_indices:
-                    stats = [max(col), sum(col)]
-                else:
-                    stats = [min(col), max(col), np.sum(np.abs(col))]
-                output.extend(stats)
-            print(*output, sep="\t")
-    else:
-        print(chrom, start, end, *["."] * 32, sep="\t")
+    for line in records:
+        fields = line.strip().split("\t")
+        for i in range(3, min(len(fields), 15)):
+            value = 0.0 if fields[i] == "." else float(fields[i])
+            if maxima[i] is None or value > maxima[i]:
+                maxima[i] = value
+            if i in buffers:
+                if minima[i] is None or value < minima[i]:
+                    minima[i] = value
+                column = buffers[i]
+                column.append(value)
+                if len(column) == BLOCK_SIZE:
+                    totals[i] += np.sum(np.abs(column))
+                    column.clear()
+            else:
+                totals[i] += value
+
+    output = []
+    for i in FEATURE_COLUMNS:
+        if maxima[i] is None:
+            output.extend(["."] * (3 if i in buffers else 2))
+            continue
+        if i in buffers:
+            if buffers[i]:
+                totals[i] += np.sum(np.abs(buffers[i]))
+            output.append(minima[i])
+        output.extend((maxima[i], totals[i]))
+    return output
+
+
+def main(bed_path, annotation_path):
+    input_bed = pd.read_table(bed_path, header=None)
+    with pysam.TabixFile(annotation_path) as annotations:
+        contigs = set(annotations.contigs)
+        for chrom, start, end in input_bed.iloc[:, :3].itertuples(index=False, name=None):
+            records = annotations.fetch(chrom, start, end) if chrom in contigs else ()
+            print(chrom, start, end, *aggregate_features(records), sep="\t")
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:3])
