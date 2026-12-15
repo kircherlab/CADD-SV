@@ -237,6 +237,11 @@ relative to the current working directory.
 
 ### Coordinate-Based Scoring
 
+Coordinate-only scoring and training prepare the four BED columns directly.
+They use the annotation tracks and chromosome sizes and skip FASTA access and
+sequence extraction. Both `--seqresolved` and `--allscores` require the indexed
+reference FASTA (`ucsc/hg38.fa.bgz`).
+
 ```bash
 caddsv run examples/variants.bed \
   --annotations-dir /data/caddsv/annotations \

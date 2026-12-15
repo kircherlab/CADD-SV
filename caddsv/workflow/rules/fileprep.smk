@@ -1,26 +1,53 @@
 import os
 gpu_available = bool(os.environ.get("CUDA_VISIBLE_DEVICES"))
 segmentnt_model_dir = config.get("segmentnt_model_dir", os.path.join(ANNOT_DIR, "segment_nt"))
-rule prep_files:
-    input:
-        bed="input/id_{set}.{format}",
-        genome=ANNOT_DIR + "/ucsc/hg38.fa.bgz"
-    conda:
-        "../envs/preprocessing.yml"
-    container:
-        container_for("preprocessing")
-    output:
-        CB="beds/{set}/{set}{format}_CBinput.bed",
-        SB="beds/{set}/{set}{format}_SBinput.bed",
-        SB2="beds/{set}/{set}{format}_SBrefinput.bed"
-    shell:
-        """
-        mkdir -p beds/{wildcards.set}
-        
-        python {workflow.basedir}/scripts/retrieve_seq_for_nt.py <(bash {workflow.basedir}/scripts/input_{wildcards.format}_preprocessing.sh {input.bed}) {input.genome} > {output.SB}
-        python {workflow.basedir}/scripts/retrieve_seq_for_ref.py <(bash {workflow.basedir}/scripts/input_{wildcards.format}_preprocessing.sh {input.bed}) {input.genome} > {output.SB2}
-        cut -f1,2,3,4 {output.SB} > {output.CB}
-        """
+
+if config["sequence_model"]:
+    rule prep_files:
+        input:
+            bed="input/id_{set}.{format}",
+            genome=ANNOT_DIR + "/ucsc/hg38.fa.bgz"
+        conda:
+            "../envs/preprocessing.yml"
+        container:
+            container_for("preprocessing")
+        output:
+            CB="beds/{set}/{set}{format}_CBinput.bed",
+            SB="beds/{set}/{set}{format}_SBinput.bed",
+            SB2="beds/{set}/{set}{format}_SBrefinput.bed"
+        shell:
+            """
+            mkdir -p beds/{wildcards.set}
+
+            python {workflow.basedir}/scripts/retrieve_seq_for_nt.py <(bash {workflow.basedir}/scripts/input_{wildcards.format}_preprocessing.sh {input.bed}) {input.genome} > {output.SB}
+            python {workflow.basedir}/scripts/retrieve_seq_for_ref.py <(bash {workflow.basedir}/scripts/input_{wildcards.format}_preprocessing.sh {input.bed}) {input.genome} > {output.SB2}
+            cut -f1,2,3,4 {output.SB} > {output.CB}
+            """
+else:
+    rule prep_files:
+        input:
+            bed="input/id_{set}.{format}",
+            preprocess=workflow.basedir + "/scripts/input_{format}_preprocessing.sh"
+        conda:
+            "../envs/preprocessing.yml"
+        container:
+            container_for("preprocessing")
+        output:
+            CB="beds/{set}/{set}{format}_CBinput.bed"
+        shell:
+            """
+            # Match sequence preparation's chromosome and SV filters for direct workflow inputs.
+            bash {input.preprocess:q} {input.bed:q} |
+                awk 'BEGIN {{OFS="\\t"}}
+                    !/^chr/ {{$1="chr" $1}}
+                    $1 ~ /^chr([1-9]|1[0-9]|2[0-2]|X|Y)$/ && $4 ~ /^(DEL|DUP|INS|INV)$/ {{
+                        if ($2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/) {{
+                            print "Invalid coordinates on input record " NR > "/dev/stderr"
+                            exit 1
+                        }}
+                        print $1, int($2), int($3), $4
+                    }}' > {output.CB:q}
+            """
 
 rule flanks:
     input:
