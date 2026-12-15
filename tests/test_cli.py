@@ -551,6 +551,78 @@ class BuildSnakemakeCommandTests(unittest.TestCase):
 
 
 class RunCommandTests(unittest.TestCase):
+    def genome(self, root):
+        path = root / "ucsc" / "hg38.fa.sorted.genome"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("chr1\t1000\nchrY\t57227415\n")
+        return path
+
+    def test_bounds_filter_preserves_valid_rows_and_optional_sequence(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            self.genome(root)
+            results = self.prepare_existing_dataset(root, with_workflow_output=True)
+            bed = root / "sample.bed"
+            bed.write_text(
+                "Y\t57227300\t57227415\tDEL\nchr1\t0\t1\tINS\tACGT\n"
+                "chrY\t-1\t50\tDUP\nchr1\t0\t0\tINS\nchr1\t100\t90\tINV\n"
+                "chrY\t0\t57227416\tDEL\nchr1\tabc\t80\tDEL\n"
+            )
+            real_run = subprocess.run
+            def run_sort_only(command, **kwargs):
+                if command[0] == "sort":
+                    return real_run(command, **kwargs)
+
+            with patch("caddsv.cli.subprocess.run", side_effect=run_sort_only):
+                result = CliRunner().invoke(
+                    app, ["run", str(bed), "--annotations-dir", tmpdir,
+                          "--output-dir", str(results), "--no-use-conda"], input="y\n"
+                )
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn("skipped 5 BED records", result.output)
+            self.assertIn("2 end at or before start", result.output)
+            self.assertEqual(
+                (results / "input/id_sample.bed").read_text(),
+                "chr1\t0\t1\tINS\tACGT\nchrY\t57227300\t57227415\tDEL\n",
+            )
+
+    def test_invalid_prepared_dataset_is_preserved_and_valid_dataset_runs(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            self.genome(root)
+            results = self.prepare_existing_dataset(root, with_workflow_output=True)
+            bad = results / "input/id_bad.bed"
+            bad.write_text("chr1\t0\t1001\tDEL\n")
+            with patch("caddsv.cli.subprocess.run") as run_mock:
+                result = CliRunner().invoke(
+                    app, ["run", "bad", "sample", "--annotations-dir", tmpdir,
+                          "--output-dir", str(results), "--no-use-conda"]
+                )
+            self.assertEqual(result.exit_code, 1, result.output)
+            self.assertIn("line 1", result.output)
+            self.assertIn("dataset=sample", run_mock.call_args.args[0])
+            self.assertEqual(bad.read_text(), "chr1\t0\t1001\tDEL\n")
+            self.assertTrue((results / "scored/sample_score.tsv").exists())
+
+    def test_missing_or_bad_sizes_stop_before_scoring(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            bed = root / "check.bed"
+            bed.write_text("chr1\t0\t1001\tDEL\n")
+            args = ["run", str(bed), "--annotations-dir", tmpdir,
+                    "--output-dir", str(root / "results")]
+            with patch("caddsv.cli.subprocess.run") as run_mock:
+                for contents in (None, "", "chr1\tabc\n", "chrY\t1000\n"):
+                    if contents is not None:
+                        self.genome(root).write_text(contents)
+                    result = CliRunner().invoke(app, args)
+                    self.assertEqual(result.exit_code, 2, result.output)
+                self.genome(root)
+                result = CliRunner().invoke(app, args)
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(len((root / "results/scored/check_score.tsv").read_text().splitlines()), 2)
+                run_mock.assert_not_called()
+
     def prepare_existing_dataset(self, root, with_workflow_output=False):
         results = root / "results"
         input_dir = results / "input"
@@ -564,6 +636,18 @@ class RunCommandTests(unittest.TestCase):
                 "chr1\t1\t2\tDEL\t0.1000\n"
             )
         return results
+
+    def test_unlock_bypasses_bounds_and_missing_sizes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            results = self.prepare_existing_dataset(Path(tmpdir))
+            (results / "input/id_sample.bed").write_text("chr1\t0\t0\tINS\n")
+            with patch("caddsv.cli.subprocess.run") as run_mock:
+                result = CliRunner().invoke(
+                    app, ["run", "sample", "--unlock", "--no-use-conda",
+                          "--annotations-dir", tmpdir, "--output-dir", str(results)]
+                )
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn("--unlock", run_mock.call_args.args[0])
 
     def test_first_class_dry_run_does_not_publish_stale_scores(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -641,13 +725,14 @@ class RunCommandTests(unittest.TestCase):
                 Path(tmpdir),
                 with_workflow_output=True,
             )
+            self.genome(Path(tmpdir))
             with patch("caddsv.cli.subprocess.run") as run_mock:
                 result = CliRunner().invoke(
                     app,
                     [
                         "run",
                         "sample",
-                        "--output-dir",
+                        "--annotations-dir", tmpdir, "--output-dir",
                         str(results),
                         "--no-use-conda",
                         "--snakemake-args=--cores 8 --until score",
@@ -700,13 +785,14 @@ class RunCommandTests(unittest.TestCase):
             source.write_text(source_contents)
 
             cache_home = root / "cache"
+            self.genome(Path(tmpdir))
             with patch("caddsv.cli.subprocess.run") as run_mock:
                 result = runner.invoke(
                     app,
                     [
                         "run",
                         "sample",
-                        "--output-dir",
+                        "--annotations-dir", tmpdir, "--output-dir",
                         str(results),
                         "--no-use-conda",
                         "--snakemake-args",
@@ -794,6 +880,7 @@ class RunCommandTests(unittest.TestCase):
                 "chr1\t1\t2\tDEL\n"
             )
 
+            self.genome(root)
             cache_home = root / "cache"
             with patch("caddsv.cli.subprocess.run") as run_mock:
                 result = runner.invoke(
@@ -801,7 +888,7 @@ class RunCommandTests(unittest.TestCase):
                     [
                         "run",
                         "sample",
-                        "--output-dir",
+                        "--annotations-dir", tmpdir, "--output-dir",
                         str(results),
                         "--use-singularity",
                         "--singularity-args=--nv",

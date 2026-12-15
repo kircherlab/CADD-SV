@@ -59,7 +59,11 @@ rule gene_model_tmp:
         temp("beds/{set}/{set}{format}_gm_tmp.{bedflanks}"),
     shell:
         """
-        tabix {input.anno} -R {input.merg} | awk '{{ if ($0 ~ "transcript_id") print $0; else print $0" transcript_id \\"\\";"; }}' | gtf2bed - | cut -f1,2,3,8,10  > {output}
+        # HTSlib selects BED coordinates by region filename. Link the same bytes locally.
+        regions={output:q}.regions.bed
+        trap 'rm -f -- "$regions"' EXIT
+        ln -srf -- {input.merg:q} "$regions"
+        tabix {input.anno:q} -R "$regions" | awk '{{ if ($0 ~ "transcript_id") print $0; else print $0" transcript_id \\"\\";"; }}' | gtf2bed - | cut -f1,2,3,8,10  > {output}
         """
 
 # genemodels

@@ -237,6 +237,11 @@ relative to the current working directory.
 
 ### Coordinate-Based Scoring
 
+Coordinate-only scoring and training prepare the four BED columns directly.
+They use the annotation tracks and chromosome sizes and skip FASTA access and
+sequence extraction. Both `--seqresolved` and `--allscores` require the indexed
+reference FASTA (`ucsc/hg38.fa.bgz`).
+
 ```bash
 caddsv run examples/variants.bed \
   --annotations-dir /data/caddsv/annotations \
@@ -326,6 +331,17 @@ Before running Snakemake, the CLI adds missing `chr` prefixes, keeps standard
 chromosomes (`chr1` through `chr22`, `chrX`, `chrY`), keeps supported SV types,
 skips short rows, sorts by chromosome and start, and writes the normalized file
 under `<output-dir>/input/`.
+
+For scoring and training, the CLI checks BED coordinates against
+`<annotations-dir>/ucsc/hg38.fa.sorted.genome`. Coordinates must be decimal integers
+satisfying `0 <= start < end <= chromosome length`. Use a one-base interval for an
+insertion. The CLI skips invalid rows in new BED files and reports counts by
+reason. Missing or malformed chromosome sizes stop validation.
+
+When rerunning a prepared dataset by name, the CLI reports the first invalid
+line and skips that dataset without editing it. Other valid datasets run, and
+the command exits with a nonzero status. Pass the original BED file to filter
+it again. Dry runs, inspection commands and unlock operations bypass bounds checks.
 
 If no records remain in a BED file, CADD-SV skips scoring that dataset and
 writes a header-only TSV with the coordinate and score columns for the selected

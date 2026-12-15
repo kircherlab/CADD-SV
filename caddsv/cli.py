@@ -1,3 +1,4 @@
+from collections import Counter
 from pathlib import Path, PurePosixPath
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
@@ -828,6 +829,45 @@ def get(
     else:
         raise typer.BadParameter("Expected 'annotations', 'segmentnt', or 'envs'.")
 
+
+def _load_chrom_sizes(path: Path) -> dict[str, int]:
+    sizes = {}
+    try:
+        with path.open() as genome:
+            for number, line in enumerate(genome, 1):
+                if not line.strip() or line.startswith("#"):
+                    continue
+                fields = line.split()
+                if len(fields) != 2 or not fields[1].isdecimal() or int(fields[1]) <= 0:
+                    raise typer.BadParameter(f"Invalid chromosome size at {path}, line {number}.")
+                chrom, length = fields
+                if chrom in sizes:
+                    raise typer.BadParameter(f"Duplicate chromosome {chrom} in {path}.")
+                sizes[chrom] = int(length)
+    except (OSError, UnicodeError) as exc:
+        raise typer.BadParameter(f"Cannot read chromosome sizes from {path}: {exc}") from exc
+    if not sizes:
+        raise typer.BadParameter(f"No chromosome sizes found in {path}.")
+    return sizes
+
+
+def _coordinate_error(start_text: str, end_text: str, length: int) -> Optional[str]:
+    try:
+        start, end = int(start_text), int(end_text)
+    except ValueError:
+        return "non-integer coordinate"
+    if start < 0:
+        return "negative start"
+    if not (start_text.isascii() and start_text.isdecimal()
+            and end_text.isascii() and end_text.isdecimal()):
+        return "invalid coordinate format"
+    if end <= start:
+        return "end at or before start"
+    if end > length:
+        return "end exceeds chromosome length"
+    return None
+
+
 @app.command()
 def run(
     ctx: typer.Context,
@@ -990,6 +1030,33 @@ def run(
     allowed_chroms = {f"chr{i}" for i in range(1, 23)} | {"chrX", "chrY"}
     allowed_svtypes = {"DEL", "DUP", "INS", "INV"}
 
+    skip_postprocessing = (
+        dry_run
+        or unlock
+        or bool(
+            extra_snakemake_options
+            & (_SNAKEMAKE_INSPECTION_OPTIONS | _SNAKEMAKE_DESTRUCTIVE_OPTIONS)
+        )
+    )
+    genome_dir = Path(annot_dir)
+    overrides, _ = split_snakemake_config_args(extra_snakemake_args)
+    for option in overrides:
+        if option.startswith("annotations_dir="):
+            genome_dir = Path(option.split("=", 1)[1])
+            if not genome_dir.is_absolute():
+                genome_dir = results_dir / genome_dir
+    genome_path = genome_dir / "ucsc" / "hg38.fa.sorted.genome"
+    chrom_sizes = {}
+    rejected_prepared = False
+
+    def chromosome_length(chrom: str) -> int:
+        nonlocal chrom_sizes
+        if not chrom_sizes:
+            chrom_sizes = _load_chrom_sizes(genome_path)
+        if chrom not in chrom_sizes:
+            raise typer.BadParameter(f"Missing chromosome {chrom} in {genome_path}.")
+        return chrom_sizes[chrom]
+
     for raw in items:
         p = Path(raw)
 
@@ -1049,7 +1116,9 @@ def run(
             target = input_dir / f"id_{name}.bed"
 
             # Preprocess input file to a temp file first (filter + sort)
-            with tempfile.NamedTemporaryFile(mode="w+", delete=False, suffix=".bed") as tmp_f:
+            invalid = Counter()
+            retained = 0
+            with tempfile.NamedTemporaryFile(mode="w+", suffix=".bed") as tmp_f:
                 tmp_path = tmp_f.name
                 # 1) Clean/filter rows
                 with bed_path.open() as in_f:
@@ -1078,21 +1147,32 @@ def run(
                         if svtype not in allowed_svtypes:
                             continue
 
+                        if not skip_postprocessing:
+                            reason = _coordinate_error(fields[1], fields[2], chromosome_length(chrom))
+                            if reason:
+                                invalid[reason] += 1
+                                continue
+                        retained += 1
                         tmp_f.write("\t".join(fields) + "\n")
 
                 tmp_f.flush()
 
-            # 2) Sort cleaned rows if any remain
-            sorted_tmp_path = tmp_path
-            if os.path.getsize(tmp_path):
                 with tempfile.NamedTemporaryFile(mode="w+", delete=False, suffix=".bed") as sorted_tmp:
                     sorted_tmp_path = sorted_tmp.name
-                    subprocess.run(
-                        ["sort", "-k1,1", "-k2,2n", tmp_path],
-                        stdout=sorted_tmp,
-                        check=True,
-                    )
-                os.unlink(tmp_path)
+                    if retained:
+                        subprocess.run(
+                            ["sort", "-k1,1", "-k2,2n", tmp_path],
+                            stdout=sorted_tmp,
+                            check=True,
+                        )
+
+            if invalid:
+                details = ", ".join(f"{count} {reason}" for reason, count in invalid.items())
+                typer.echo(
+                    f"Warning: {bed_path}: skipped {sum(invalid.values())} BED records "
+                    f"({details}). Retained {retained}.",
+                    err=True,
+                )
 
             # Now compare preprocessed content with existing target
             if target.exists():
@@ -1136,16 +1216,32 @@ def run(
                     f"  - call CADD-SV with a BED/TSV file (recommended), e.g. 'caddsv {name}.bed'\n"
                     f"  - create {expected} manually."
                 )
+            if not sequence_only and not skip_postprocessing:
+                with expected.open() as prepared:
+                    for number, line in enumerate(prepared, 1):
+                        fields = line.rstrip("\n").split("\t", 4)
+                        if len(fields) < 4 or fields[0] not in allowed_chroms:
+                            reason = "expected a normalized four-column BED record"
+                        else:
+                            reason = _coordinate_error(
+                                fields[1], fields[2], chromosome_length(fields[0])
+                            )
+                        if reason:
+                            typer.echo(
+                                f"Error: skipping prepared dataset {name}: {expected}, "
+                                f"line {number}: {reason}. Reprocess the original BED file.",
+                                err=True,
+                            )
+                            rejected_prepared = True
+                            break
+                    else:
+                        datasets.append(name)
+                continue
             datasets.append(name)
 
-    skip_postprocessing = (
-        dry_run
-        or unlock
-        or bool(
-            extra_snakemake_options
-            & (_SNAKEMAKE_INSPECTION_OPTIONS | _SNAKEMAKE_DESTRUCTIVE_OPTIONS)
-        )
-    )
+    if not datasets and rejected_prepared:
+        raise typer.Exit(code=1)
+
     if mode == "scoring" and not skip_postprocessing:
         nonempty_datasets = []
         columns = ["chr", "start", "end", "type", "CADD-SV_PHRED", "CADD-SV_score"]
@@ -1162,6 +1258,8 @@ def run(
                 typer.echo(f"No scorable BED records for {name}; wrote {destination}.")
         datasets = nonempty_datasets
         if not datasets:
+            if rejected_prepared:
+                raise typer.Exit(code=1)
             return
 
     datasets_value = ",".join(datasets)
@@ -1282,6 +1380,10 @@ def run(
             write_final_score_file(src, dst)
 
         typer.echo(f"Final scores written to: {outdir.resolve()}")
+
+
+    if rejected_prepared:
+        raise typer.Exit(code=1)
 
 
 @app.command(hidden=True)
