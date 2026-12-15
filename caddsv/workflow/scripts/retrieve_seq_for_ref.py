@@ -2,6 +2,8 @@ import pandas as pd
 import pysam
 import sys
 
+from sequence_utils import fetch_trimmed_span
+
 def transform_genomic_sequence(sequence):
     transformed_sequence = []
     i = 0
@@ -18,11 +20,6 @@ def transform_genomic_sequence(sequence):
             transformed_sequence.append(sequence[i])
             i += 1
     return ''.join(transformed_sequence)
-
-def trim_span(span_seq):
-    if len(span_seq) > 1008:
-        return span_seq[:498] + 'N' * 12 + span_seq[-498:]
-    return span_seq
 
 # Input
 input_file = sys.argv[1]
@@ -52,8 +49,9 @@ for _, row in input.iterrows():
         seq = upstr + downstr
     elif svtype in ["DEL", "INV", "DUP"]:
         upstr = hg38fasta.fetch(chrom, start - upstream_length, start)
-        span = hg38fasta.fetch(chrom, start, end)
-        span = trim_span(span[::-1] if svtype == "INV" else span)
+        span = fetch_trimmed_span(hg38fasta, chrom, start, end)
+        if svtype == "INV":
+            span = span[::-1]
         downstr = hg38fasta.fetch(chrom, end, end + 96)
         seq = upstr + span + downstr
     else:

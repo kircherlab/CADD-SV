@@ -2,6 +2,8 @@ import pandas as pd
 import pysam
 import sys
 
+from sequence_utils import fetch_trimmed_span
+
 def transform_genomic_sequence(sequence):
     transformed_sequence = []
     i = 0
@@ -115,34 +117,18 @@ for i, row in input.iterrows():
             seq = transform_genomic_sequence(seq)
         print(row[0], row[1], row[2], row[3], seq.upper(), sep="\t")
     elif (row[3] == "INV"):
-        row[4] = hg38fasta.fetch(row[0], row[1], row[2])
+        span = fetch_trimmed_span(hg38fasta, row[0], row[1], row[2])
         upstr = hg38fasta.fetch(row[0], row[1]-upstream_length, row[1])
         downstr = hg38fasta.fetch(row[0], row[2], row[2]+96)
-        if len(row[4]) > 1008:
-            # If the length of row[4] is greater than 25200 characters
-            first_part = row[4][:498]  # First 12450 characters
-            last_part = row[4][-498:]  # Last 12450 characters
-            row4_modified = first_part + 'N' * 12 + last_part  # Insert 50 'N's in between
-        else:
-            # If the length of row[4] is less than or equal to 25200 characters
-            row4_modified = row[4]
-        seq = upstr + row4_modified[::-1] + downstr
+        seq = upstr + span[::-1] + downstr
         if "N" in seq:
             seq = transform_genomic_sequence(seq)
         print(row[0], row[1], row[2], row[3], seq.upper(), sep="\t")
     elif (row[3] == "DUP"):
-        row[4] = hg38fasta.fetch(row[0], row[1], row[2])
+        span = fetch_trimmed_span(hg38fasta, row[0], row[1], row[2])
         upstr = hg38fasta.fetch(row[0], max(0, row[2] - 96), row[2])
         downstr = hg38fasta.fetch(row[0], row[2], row[2]+96)
-        if len(row[4]) > 1008:
-            # If the length of row[4] is greater than 25200 characters
-            first_part = row[4][:498]  # First 12450 characters
-            last_part = row[4][-498:]  # Last 12450 characters
-            row4_modified = first_part + 'N' * 12 + last_part  # Insert 50 'N's in between
-        else:
-            # If the length of row[4] is less than or equal to 25200 characters
-            row4_modified = row[4]
-        seq = upstr + row4_modified + downstr
+        seq = upstr + span + downstr
         if "N" in seq:
             seq = transform_genomic_sequence(seq)
         print(row[0], row[1], row[2], row[3], seq.upper(), sep="\t")
