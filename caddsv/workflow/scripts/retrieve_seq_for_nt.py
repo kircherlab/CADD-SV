@@ -132,7 +132,7 @@ for i, row in input.iterrows():
         print(row[0], row[1], row[2], row[3], seq.upper(), sep="\t")
     elif (row[3] == "DUP"):
         row[4] = hg38fasta.fetch(row[0], row[1], row[2])
-        upstr = hg38fasta.fetch(row[0], row[2]-96, row[2])
+        upstr = hg38fasta.fetch(row[0], max(0, row[2] - 96), row[2])
         downstr = hg38fasta.fetch(row[0], row[2], row[2]+96)
         if len(row[4]) > 1008:
             # If the length of row[4] is greater than 25200 characters
